@@ -1,15 +1,63 @@
+# if not already have repository:
+# Clone Qt for Python
+cd # outside project folder
+git clone https://code.qt.io/pyside/pyside-setup.git
+
+# Download Android SDK and NDK
+cd ~/pyside-setup
+
+python tools/cross_compile_android/main.py \
+    --download-only \
+    --skip-update \
+    --auto-accept-license
+
+# VERIFY INSTALLATION
+echo "===== SDK ====="
+ls -lah ~/.pyside6_android_deploy/android-sdk/
+
+echo
+echo "===== NDK ====="
+ls -lah ~/.pyside6_android_deploy/android-ndk/
+
+echo
+echo "===== NDK VERSION ====="
+cat ~/.pyside6_android_deploy/android-ndk/android-ndk-r28c/source.properties
+
+
+######
 export JAVA_HOME=/usr/lib/jvm/java-17-openjdk
 export PATH="$JAVA_HOME/bin:$PATH"
 
+rm -rf .buildozer/android/platform/build-arm64-v8a/build/other_builds/hostpython3/desktop/hostpython3/native-build
+export CPPFLAGS="-I/usr/include/openssl-3"
+export LDFLAGS="-L/usr/lib/openssl-3 -Wl,-rpath,/usr/lib/openssl-3"
+export PKG_CONFIG_PATH="/usr/lib/openssl-3/pkgconfig"
+
+# REMEMBER USE LATEST NDK VERSION (30) TO RESOLVE AN ISSUE
+cp "/home/yannis/.pyside6_android_deploy/android-sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "/mnt/Tritos/University/codes/python/Library/NextTask_android_project/deployment/.buildozer/android/platform/build-arm64-v8a/build/libs_collections/NextTask/arm64-v8a/libc++_shared.so"
+cp "/home/yannis/.pyside6_android_deploy/android-sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "/mnt/Tritos/University/codes/python/Library/NextTask_android_project/deployment/.buildozer/android/platform/build-arm64-v8a/dists/NextTask/libs/arm64-v8a/libc++_shared.so"
+
+# REMEMBER TO MAKE THE EDITS (LISTED ON MY GITHUB) ON "/home/yannis/python_venvs/default_venv/lib/python3.14/site-packages/PySide6/scripts/deploy_lib/android/buildozer.py"
+
+FOR DEBUGGING!!:
+cd "/mnt/Tritos/University/codes/python/Library/NextTask_android_project/deployment/.buildozer/android/platform/build-arm64-v8a/dists/NextTask"
+./gradlew --no-daemon assembleDebug
+
 cd NextTask_android_project/
+
+# remember pyside6-android-deploy deletes and recreates folders such as .buildozer
 
 pyside6-android-deploy \
     --keep-deployment-files \
     --name "NextTask" \
-    --wheel-pyside=/mnt/Tritos/University/codes/python/Library/android_wheels/pyside6-6.12.0-6.12.0-cp310-abi3-android_aarch64.whl \
-    --wheel-shiboken=/mnt/Tritos/University/codes/python/Library/android_wheels/shiboken6-6.12.0-6.12.0-cp310-abi3-android_aarch64.whl
+    --wheel-pyside=/mnt/Tritos/University/codes/python/Library/android_wheels/pyside6-6.12.1-6.12.1-cp310-abi3-android_aarch64.whl \
+    --wheel-shiboken=/mnt/Tritos/University/codes/python/Library/android_wheels/shiboken6-6.12.1-6.12.1-cp310-abi3-android_aarch64.whl \
+    2>&1 | tee android-build.log
 
 
 
 adb devices
 adb install -r "/mnt/Tritos/University/codes/python/Library/NextTask_android_project/NextTask-0.1-arm64-v8a-debug.apk"
+
+useful inspect logs command:
+adb logcat | grep -v 'extracting _python_bundle' | grep -iE 'python|pyside|traceback|exception|fatal'
