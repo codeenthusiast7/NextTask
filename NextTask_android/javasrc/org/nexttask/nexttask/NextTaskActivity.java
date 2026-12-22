@@ -1,4 +1,3 @@
-
 package org.nexttask.nexttask;
 
 import org.kivy.android.PythonActivity;
