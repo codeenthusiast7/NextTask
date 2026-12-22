@@ -1,18 +1,20 @@
+from shiboken6 import isValid
 from pathlib import Path
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QDialog,
-    QPushButton, QLabel, QLineEdit, QTextEdit, QTreeView, QFileDialog, QScrollArea,
+    QPushButton, QLabel, QLineEdit, QTextEdit, QTreeView, QScrollArea,
     QMessageBox, QSplitter, QFrame, QSizePolicy, QAbstractItemView, QToolBar, QToolButton,
-    QMenu
+    QMenu, QListWidget, QListWidgetItem
 )
 from PySide6.QtGui import (
     QFont, QColor, QTextCursor, QTextCharFormat, QStandardItemModel,
-    QStandardItem, QIcon, QBrush, QDesktopServices
+    QStandardItem, QIcon, QBrush, QPixmap, QPainter
 )
 from PySide6.QtCore import (
     Qt, QItemSelectionModel, QSortFilterProxyModel, QObject, Signal, QSettings, 
-    QStandardPaths, QUrl, QFile, QIODevice, QTimer
+    QStandardPaths, QTimer
 )
+import shutil
 import sys
 import sqlite3
 import random
@@ -21,12 +23,14 @@ from string import ascii_lowercase
 from datetime import datetime
 from fractions import Fraction
 from math import lcm
+from PySide6.QtSvg import QSvgRenderer
 import resources_rc
 import csv
 import json
 from jnius import autoclass
 import base64
 import io
+import filecmp
 
 mime_types = {
     "txt": "text/plain",
@@ -167,6 +171,42 @@ def copy_directory(source, destination):
             copy_file(item, target)
 
     return destination
+
+
+_folder_icon = None
+
+
+def folder_icon():
+    """Draw the SVG ourselves, so Qt's SVG plugins are not needed."""
+    global _folder_icon
+
+    if _folder_icon is None:
+        renderer = QSvgRenderer(icon_folder_dir)
+
+        if not renderer.isValid():
+            print(f"Cannot load icon: {icon_folder_dir}", file=sys.stderr)
+            style = QApplication.style()
+            return style.standardIcon(style.StandardPixmap.SP_DirIcon)
+
+        renderer.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        pixmap = QPixmap(128, 128)
+        pixmap.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+
+        _folder_icon = QIcon(pixmap)
+
+    return _folder_icon
+
+
+def delete_folder(folder):
+    """Permanently delete a task's Notes folder, if it has one."""
+    folder = Path(folder)
+
+    if folder.is_dir():
+        shutil.rmtree(folder)
 
 
 def update_row_pos():
@@ -371,6 +411,24 @@ def export_folder(parent, source, callback):
         )
 
     _launch_android_picker(parent, "launchExportFolder", folder_picked)
+
+def folder_diff(original, imported):
+    """Compare two folders by relative file names and contents."""
+    def files(folder):
+        # a missing folder just gives an empty dict
+        return {p.relative_to(folder).as_posix(): p
+                for p in folder.rglob("*") if p.is_file()}
+
+    a, b = files(original), files(imported)
+
+    return {
+        "Only in original": sorted(a.keys() - b.keys()),
+        "Only in imported": sorted(b.keys() - a.keys()),
+        "Different content": sorted(
+            name for name in a.keys() & b.keys()
+            if not filecmp.cmp(a[name], b[name], shallow=False)
+        ),
+    }
 
 
 class ErrorRedirector(QObject):
@@ -1048,6 +1106,7 @@ class NextTask(QMainWindow):
 
                 rowid = c.lastrowid
                 folder_url = notes_url / f'{rowid}'  # .../Notes/1
+                delete_folder(folder_url)
 
                 c.execute('''
                     UPDATE tasks
@@ -1076,7 +1135,7 @@ class NextTask(QMainWindow):
                 row_items[0].setData(self.tree_model_completed.rowCount() + 1, Qt.ItemDataRole.UserRole + 1)
                 row_items[2].setData(full_task, Qt.ItemDataRole.UserRole)
                 if fnames:
-                    row_items[4].setIcon(QIcon(icon_folder_dir))
+                    row_items[4].setIcon(folder_icon())
                 row_items[4].setData(folder_url, Qt.ItemDataRole.UserRole)
                 row_items[5].setData(datetime_obj, Qt.ItemDataRole.UserRole)
                 row_items[6].setTextAlignment(Qt.AlignCenter)
@@ -1307,19 +1366,18 @@ class NextTask(QMainWindow):
                 db = tasks_db
                 model = self.tree_model
                 selection_model = self.tree.selectionModel()
-                proxy_indexes = selection_model.selectedRows()
-                selection = [self.proxy.mapToSource(pindex) for pindex in proxy_indexes]
+                selection = [self.proxy.mapToSource(pindex) for pindex in selection_model.selectedRows()]
             elif self.tree_completed.isVisible():
                 db = completed_db
                 model = self.tree_model_completed
                 selection_model = self.tree_completed.selectionModel()
-                selection = selection_model.selectedRows()
+                selection = [self.proxy_completed.mapToSource(pindex) for pindex in selection_model.selectedRows()]
             else:
                 return
         
             if not selection:
                 return
-            if QMessageBox.question(self, 'Warning!', 'Delete the selected tasks?') != QMessageBox.Yes:
+            if QMessageBox.question(self, 'Warning!', 'Delete the selected tasks and any stored files?') != QMessageBox.Yes:
                 return
             conn = sqlite3.connect(db)
             c = conn.cursor()
@@ -1327,6 +1385,12 @@ class NextTask(QMainWindow):
             for row in rows:
                 row_item = model.item(row, 0)
                 rowid = int(row_item.data(Qt.ItemDataRole.UserRole))
+                if db == completed_db:
+                    try:
+                        delete_folder(model.item(row, 4).data(Qt.ItemDataRole.UserRole))
+                    except OSError as e:
+                        self.txt_main.append(f"Task not removed, cannot delete its files: {e}")
+                        continue
                 c.execute('DELETE from tasks WHERE rowid=?', (rowid,))
                 model.removeRow(row)
             conn.commit()
@@ -1445,72 +1509,51 @@ class NextTask(QMainWindow):
             if not index.isValid() or index.column() != 4:
                 return
 
-            index = self.proxy_completed.mapToSource(index)
+            row = self.proxy_completed.mapToSource(index).row()
+            folder = Path(self.tree_model_completed.item(row, 4).data(Qt.ItemDataRole.UserRole))
 
-            path = self.tree_model_completed.item(index.row(), 4).data(Qt.ItemDataRole.UserRole)
-            if Path(path).is_dir():
-                QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-            else:
-                dialog = QDialog(self)
-                dialog.setWindowTitle("Upload files menu")
-                layout = QVBoxLayout(dialog)
+            dialog = QDialog(self)
+            dialog.setWindowTitle("Files")
+            dialog.setMinimumSize(320, 400)
+            layout = QVBoxLayout(dialog)
+            file_list = QListWidget()
+            bt_add_files = QPushButton("Add files")
+            bt_close = QPushButton("Close")
+            layout.addWidget(file_list)
+            layout.addWidget(bt_add_files)
+            layout.addWidget(bt_close)
 
-                frame_up = QFrame(dialog)
-                frame_down = QFrame(dialog)
-                layout.addWidget(frame_up)
-                layout.addWidget(frame_down)
-
-                layout_up = QGridLayout(frame_up)
-                layout_down = QHBoxLayout(frame_down)
-
-                lbl_files = QLabel("Upload files ")
-                bt_files = QPushButton("Upload")
-                layout_up.addWidget(lbl_files, 0, 0)
-                layout_up.addWidget(bt_files, 0, 1)
-
-                bt_cancel = QPushButton("Cancel")
-                bt_ok = QPushButton("OK")
-                layout_down.addWidget(bt_cancel)
-                layout_down.addWidget(bt_ok)
-
-                fnames = []
-
-                def store_files():
-
-                    def files_selected(selected):
-                        nonlocal fnames
-
-                        if selected is None:
-                            return
-
-                        fnames = selected if isinstance(selected, list) else [selected]
-
-                        bt_files.setText(
-                            "Files selected" if len(fnames) > 1
-                            else "File selected"
-                        )
-
-                    open_files(self, files_selected)
-
-                bt_files.clicked.connect(store_files)
-                bt_cancel.clicked.connect(dialog.reject)
-                bt_ok.clicked.connect(dialog.accept)
-
-                dialog.adjustSize()
-
-                if dialog.exec() == QDialog.DialogCode.Rejected:
+            def refresh():
+                file_list.clear()
+                if not folder.is_dir():
                     return
+                for path in sorted(folder.rglob("*")):
+                    if path.is_file():
+                        item = QListWidgetItem(str(path.relative_to(folder)))
+                        item.setData(Qt.ItemDataRole.UserRole, str(path))
+                        file_list.addItem(item)
 
-                rowid = self.tree_model_completed.item(index.row(), 4).data(Qt.ItemDataRole.UserRole)
-                folder_url = notes_url / f'{rowid}'
+            def view_file(item):
+                try:
+                    _picker_activity.openFile(item.data(Qt.ItemDataRole.UserRole))
+                except Exception as e:
+                    QMessageBox.warning(dialog, "Cannot open file", str(e))
 
-                if fnames:
-                    if not Path(folder_url).is_dir():
-                        self.tree_model_completed.item(index.row(), 4).setIcon(QIcon(icon_folder_dir))
+            def files_selected(selected):
+                if selected is None:
+                    return
+                folder.mkdir(exist_ok=True)
+                for fname in selected if isinstance(selected, list) else [selected]:
+                    copy_file(fname, folder)
+                self.tree_model_completed.item(row, 4).setIcon(folder_icon())
+                refresh()
 
-                    folder_url.mkdir(exist_ok=True)
-                    for fname in fnames:
-                        copy_file(fname, folder_url)
+            file_list.itemClicked.connect(view_file)
+            bt_add_files.clicked.connect(lambda: open_files(self, files_selected))
+            bt_close.clicked.connect(dialog.accept)
+
+            refresh()
+            dialog.exec()
 
 
         # Connections
@@ -1617,7 +1660,7 @@ class NextTask(QMainWindow):
                 row_items[0].setData(n + 1, Qt.ItemDataRole.UserRole + 1)
                 row_items[2].setData(f"{ctask[1]}, {ctask[2]}", Qt.ItemDataRole.UserRole)
                 if Path(ctask[4]).is_dir():
-                    row_items[4].setIcon(QIcon(icon_folder_dir))
+                    row_items[4].setIcon(folder_icon())
                 row_items[4].setData(ctask[4], Qt.ItemDataRole.UserRole)
                 row_items[5].setData(datetime_obj, Qt.ItemDataRole.UserRole)
                 row_items[6].setTextAlignment(Qt.AlignCenter)
@@ -1954,7 +1997,7 @@ class NextTask(QMainWindow):
                 QMessageBox.critical(self, "Export error",
                                      result.get("error", "Unable to export Notes."))
 
-        filename = "tasks.txt" if tree == self.tree else "completed.txt"
+        filename = "tasks.txt" if tree == self.tree else "completed_tasks.txt"
         save_file(self, buffer.getvalue(), export_result,
                   filter="txt", filename=filename)
                     
@@ -1992,10 +2035,18 @@ class NextTask(QMainWindow):
 
             fname = ""
 
+            def set_busy(busy):
+                for button in (bt_ok, bt_file, bt_notes):
+                    button.setEnabled(not busy)
+
             def select_file():
 
                 def file_selected(selected):
                     nonlocal fname
+
+                    if not isValid(dialog):  # closed while picking
+                        return
+                    set_busy(False)
 
                     if selected is None:
                         return
@@ -2003,6 +2054,7 @@ class NextTask(QMainWindow):
                     fname = selected[0] if isinstance(selected, list) else selected
                     bt_file.setText("File selected")
 
+                set_busy(True)
                 open_files(self, file_selected, filter="txt")
 
             def select_notes():
@@ -2010,12 +2062,20 @@ class NextTask(QMainWindow):
                 def notes_selected(folder):
                     nonlocal notes_import
 
+                    if not isValid(dialog):
+                        return
+                    set_busy(False)
+
                     if folder is None:
+                        bt_notes.setText("Select")
+                        notes_import = None
                         return
 
                     notes_import = Path(folder)
                     bt_notes.setText('Folder selected')
 
+                set_busy(True)
+                bt_notes.setText("Copying...")
                 open_folder(self, notes_selected)
 
             bt_file.clicked.connect(select_file)
@@ -2132,8 +2192,23 @@ class NextTask(QMainWindow):
                                 datetime_obj = None
                                 datetime_strf = None
                                 completitions = 1
-                            if f"{name}, {task}" in ctask_names:
-                                self.txt_main.append(f"'{name}, {task}' already completed. Checks folders with IDs {ctask_ids[ctask_names.index(f'{name}, {task}')]} (original) and {sql_ID} (imported) for differences.")
+                            key = f"{name}, {task}"
+                            if key in ctask_names:
+                                original_id = ctask_ids[ctask_names.index(key)]
+                                msg = f"'{key}' already completed."
+
+                                if notes_import:
+                                    diff = folder_diff(notes_url / str(original_id),
+                                                       notes_import / str(sql_ID))
+                                    lines = [f"  {label}: {', '.join(names)}"
+                                             for label, names in diff.items() if names]
+                                    if lines:
+                                        msg += (f" Files differ (original ID {original_id}, "
+                                                f"imported ID {sql_ID}):\n" + "\n".join(lines))
+                                    else:
+                                        msg += " No file differences."
+
+                                self.txt_main.append(msg)
                                 continue
                             c.execute('''INSERT INTO tasks VALUES (:name,
                                                                     :task,
@@ -2153,6 +2228,7 @@ class NextTask(QMainWindow):
 
                             rowid = c.lastrowid
                             folder_url = notes_url / f'{rowid}'
+                            delete_folder(folder_url)
 
                             c.execute('''
                                 UPDATE tasks
@@ -2184,12 +2260,13 @@ class NextTask(QMainWindow):
                             row_items[0].setData(self.tree_model_completed.rowCount() + 1, Qt.ItemDataRole.UserRole + 1)
                             row_items[2].setData(f"{name}, {task}", Qt.ItemDataRole.UserRole)
                             if folder_url.exists():
-                                row_items[4].setIcon(QIcon(icon_folder_dir))
+                                row_items[4].setIcon(folder_icon())
                             row_items[4].setData(str(folder_url), Qt.ItemDataRole.UserRole)
                             row_items[5].setData(datetime_obj, Qt.ItemDataRole.UserRole)
                             row_items[6].setTextAlignment(Qt.AlignCenter)
                             self.tree_model_completed.appendRow(row_items)
                             ctask_names.append(f"{name}, {task}")
+                            ctask_ids.append(rowid)
                         self.lbl_score_all.setText('Completed: ' + str(self.total_score))
                     conn.commit()
                     conn.close()
