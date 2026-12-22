@@ -245,6 +245,7 @@ def focus_lbl(_, lbl):
         w.focused.remove(entry)
 
 
+_picker_timer = None
 _picker_activity = autoclass(
     "org.nexttask.nexttask.NextTaskActivity"
 )
