@@ -1,3 +1,7 @@
+usefull links:
+https://github.com/kivy/buildozer/blob/master/buildozer/default.spec
+https://github.com/codeenthusiast7/NextTask/tree/main/NextTask_android
+
 # if not already have repository:
 # Clone Qt for Python
 cd # outside project folder
@@ -38,6 +42,7 @@ cp "/home/yannis/.pyside6_android_deploy/android-sdk/ndk/30.0.16248370/toolchain
 cp "/home/yannis/.pyside6_android_deploy/android-sdk/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "/mnt/Tritos/University/codes/python/Library/NextTask_android_project/deployment/.buildozer/android/platform/build-arm64-v8a/dists/NextTask/libs/arm64-v8a/libc++_shared.so"
 
 # REMEMBER TO MAKE THE EDITS (LISTED ON MY GITHUB) ON "/home/yannis/python_venvs/default_venv/lib/python3.14/site-packages/PySide6/scripts/deploy_lib/android/buildozer.py"
+# REMEMBER TO HAVE "python-for-android" FOLDER WHICH IS "https://github.com/codeenthusiast7/python-for-android/tree/develop" REPOSITORY
 
 FOR DEBUGGING!!:
 cd "/mnt/Tritos/University/codes/python/Library/NextTask_android_project/deployment/.buildozer/android/platform/build-arm64-v8a/dists/NextTask"
@@ -50,6 +55,8 @@ cd NextTask_android_project/
 pyside6-android-deploy \
     --keep-deployment-files \
     --name "NextTask" \
+    --extra-modules=Svg  \
+    --ndk-path=/home/yannis/.pyside6_android_deploy/android-ndk/android-ndk-r30 \
     --wheel-pyside=/mnt/Tritos/University/codes/python/Library/android_wheels/pyside6-6.12.1-6.12.1-cp310-abi3-android_aarch64.whl \
     --wheel-shiboken=/mnt/Tritos/University/codes/python/Library/android_wheels/shiboken6-6.12.1-6.12.1-cp310-abi3-android_aarch64.whl \
     2>&1 | tee android-build.log
@@ -60,4 +67,6 @@ adb devices
 adb install -r "/mnt/Tritos/University/codes/python/Library/NextTask_android_project/NextTask-0.1-arm64-v8a-debug.apk"
 
 useful inspect logs command:
+adb logcat -c
+adb logcat
 adb logcat | grep -v 'extracting _python_bundle' | grep -iE 'python|pyside|traceback|exception|fatal'
