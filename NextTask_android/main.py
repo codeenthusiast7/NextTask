@@ -249,8 +249,6 @@ _picker_activity = autoclass(
     "org.nexttask.nexttask.NextTaskActivity"
 )
 
-_picker_timer = None
-
 
 def _launch_android_picker(parent, method, callback, *args):
     global _picker_timer
@@ -287,7 +285,7 @@ def _launch_android_picker(parent, method, callback, *args):
 def handle_picker_result(result):
     if not result.get("ok"):
         if not result.get("cancelled"):
-            print("Picker error:", result.get("error"))
+            print("Picker error:", result.get("error"), file=sys.stderr)
         return None
 
     if result["kind"] == "files":
@@ -1201,7 +1199,7 @@ class NextTask(QMainWindow):
                 changes.append("randomizer")
             conn = sqlite3.connect(tasks_db)
             c = conn.cursor()
-            command = f"UPDATE tasks SET {','.join([f"{change} = :{change}" for change in changes])} WHERE rowid = :rowid"
+            command = f"UPDATE tasks SET {','.join([f'{change} = :{change}' for change in changes])} WHERE rowid = :rowid"
             for rowid in selection_rowids:
                 c.execute(command, 
                           {
@@ -1876,16 +1874,16 @@ class NextTask(QMainWindow):
                 if int(repet.group("num_lo")) > int(repet.group("num_hi")):
                     self.txt_main.append(f"Skipped: {repet.group('match')}. Try: {repet.group('name')} ([{repet.group('num_hi')}-{repet.group('num_lo')}])")
                     continue
-                rizer.append(f"{repet.group("name")} [{repet.group("num_lo")}-{repet.group("num_hi")}]")
+                rizer.append(f'{repet.group("name")} [{repet.group("num_lo")}-{repet.group("num_hi")}]')
             elif repet.group("str_lo"):
                 if addup(repet.group("str_lo")) > addup(repet.group("str_hi")):
                     self.txt_main.append(f"Skipped: {repet.group('match')}. Try: {repet.group('name')} ([{repet.group('str_hi')}-{repet.group('str_lo')}])")
                     continue
-                rizer.append(f"{repet.group("name")} [{repet.group("str_lo")}-{repet.group("str_hi")}]")
+                rizer.append(f'{repet.group("name")} [{repet.group("str_lo")}-{repet.group("str_hi")}]')
             else:
                 reg2 = list(re.finditer(pattern_sample, repet.group("choices")))
-                rizer.append(
-                    f"{repet.group("name")} [{', '.join([f'{repet2.group("name")}/{repet2.group("weight")}' if repet2.group("weight") else repet2.group("name") for repet2 in reg2])}]")
+                items = [f"{r.group('name')}/{r.group('weight')}" if r.group("weight") else r.group("name") for r in reg2]
+                rizer.append(f'{repet.group("name")} [{", ".join(items)}]')
         rizer = ', '.join(rizer)
         if mode == (1,) or mode == (2,):
             self.qle_routput.setText(rizer)
