@@ -35,6 +35,20 @@ public class NextTaskActivity extends PythonActivity {
     private static final ExecutorService executor =
             Executors.newSingleThreadExecutor();
 
+    private static void start(Intent intent, int code) {
+        if (instance == null) {
+            setError("NextTaskActivity is not running (check AndroidManifest)");
+            return;
+        }
+        instance.runOnUiThread(() -> {
+            try {
+                instance.startActivityForResult(intent, code);
+            } catch (Exception e) {
+                setError(e.toString());
+            }
+        });
+    }
+            
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -42,8 +56,6 @@ public class NextTaskActivity extends PythonActivity {
     }
 
     public static void launchFiles(String mimeType) {
-        if (instance == null) return;
-
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType(mimeType);
@@ -53,12 +65,10 @@ public class NextTaskActivity extends PythonActivity {
             Intent.FLAG_GRANT_READ_URI_PERMISSION
         );
 
-        instance.startActivityForResult(intent, REQUEST_FILES);
+        start(intent, REQUEST_FILES);
     }
 
     public static void launchFolder() {
-        if (instance == null) return;
-
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
 
         intent.addFlags(
@@ -66,12 +76,10 @@ public class NextTaskActivity extends PythonActivity {
             Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         );
 
-        instance.startActivityForResult(intent, REQUEST_FOLDER);
+        start(intent, REQUEST_FOLDER);
     }
 
     public static void launchSaveFile(String mimeType) {
-        if (instance == null) return;
-
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
 
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -82,7 +90,7 @@ public class NextTaskActivity extends PythonActivity {
             Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         );
 
-        instance.startActivityForResult(intent, REQUEST_SAVE_FILE);
+        start(intent, REQUEST_SAVE_FILE);
     }
 
     @Override
