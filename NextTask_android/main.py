@@ -316,7 +316,7 @@ def open_folder(parent, callback):
     )
 
 
-def save_file(parent, data, callback, filter=None):
+def save_file(parent, data, callback, filter=None, filename="export.txt"):
     mime_type = mime_types.get(filter, "*/*")
 
     if isinstance(data, str):
@@ -355,8 +355,22 @@ def save_file(parent, data, callback, filter=None):
         parent,
         "launchSaveFile",
         handle_result,
-        mime_type
+        mime_type,
+        filename
     )
+
+def export_folder(parent, source, callback):
+    def folder_picked(result):
+        if not result.get("ok"):
+            callback(result)
+            return
+
+        # Copies in the background; the same polling picks up the result
+        _launch_android_picker(
+            parent, "copyFolderToTree", callback, result["url"], str(source)
+        )
+
+    _launch_android_picker(parent, "launchExportFolder", folder_picked)
 
 
 class ErrorRedirector(QObject):
@@ -1893,20 +1907,14 @@ class NextTask(QMainWindow):
     def export_tasks(self, tree):
         model = tree.model().sourceModel()
 
-        buffer = io.StringIO(newline="")
-        writer = csv.writer(buffer)
-
         row_items_list = [
-            [
-                model.item(row, column)
-                for column in range(model.columnCount())
-            ]
+            [model.item(row, column) for column in range(model.columnCount())]
             for row in range(model.rowCount())
         ]
+        row_items_list.sort(key=lambda row_items: int(row_items[0].text()))
 
-        row_items_list.sort(
-            key=lambda row_items: int(row_items[0].text())
-        )
+        buffer = io.StringIO(newline="")
+        writer = csv.writer(buffer)
 
         if tree == self.tree:
             for row_items in row_items_list:
@@ -1914,37 +1922,41 @@ class NextTask(QMainWindow):
 
         elif tree == self.tree_completed:
             for row_items in row_items_list:
-                row = [
+                date = row_items[5].data(Qt.ItemDataRole.UserRole)
+                writer.writerow([
                     row_items[0].data(Qt.ItemDataRole.UserRole),
                     *[item.text() for item in row_items[1:3]],
                     f"[{row_items[3].text()}]",
-                    row_items[5].data(Qt.ItemDataRole.UserRole).isoformat()
-                    if row_items[5].data(Qt.ItemDataRole.UserRole)
-                    else "",
+                    date.isoformat() if date else "",
                     row_items[6].text()
-                ]
-                writer.writerow(row)
-
-            #TODO: Add notes export functionality
-
-        data = buffer.getvalue()
+                ])
 
         def export_result(result):
-            if result.get("saved"):
-                self.txt_main.append("Export completed.")
-            elif not result.get("cancelled"):
-                QMessageBox.critical(
-                    self,
-                    "Export error",
-                    result.get("error", "Unable to save file.")
-                )
+            if not result.get("saved"):
+                if not result.get("cancelled"):
+                    QMessageBox.critical(self, "Export error",
+                                         result.get("error", "Unable to save file."))
+                return
 
-        save_file(
-            self,
-            data,
-            export_result,
-            filter="txt"
-        )
+            self.txt_main.append("Export completed.")
+
+            if (tree == self.tree_completed
+                    and notes_url.is_dir() and any(notes_url.iterdir())
+                    and QMessageBox.question(
+                        self, 'Backup Notes?',
+                        'Do you also want to export the Notes folder?') == QMessageBox.Yes):
+                export_folder(self, notes_url, notes_result)
+
+        def notes_result(result):
+            if result.get("ok"):
+                self.txt_main.append("Notes exported.")
+            elif not result.get("cancelled"):
+                QMessageBox.critical(self, "Export error",
+                                     result.get("error", "Unable to export Notes."))
+
+        filename = "tasks.txt" if tree == self.tree else "completed.txt"
+        save_file(self, buffer.getvalue(), export_result,
+                  filter="txt", filename=filename)
                     
 
     def import_tasks(self, db):
