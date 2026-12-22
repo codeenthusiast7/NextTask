@@ -29,6 +29,7 @@ public class NextTaskActivity extends PythonActivity {
     private static final int REQUEST_FILES = 4101;
     private static final int REQUEST_FOLDER = 4102;
     private static final int REQUEST_SAVE_FILE = 4103;
+    private static final int REQUEST_EXPORT_FOLDER = 4104;
 
     private static String pendingResult = null;
 
@@ -79,11 +80,12 @@ public class NextTaskActivity extends PythonActivity {
         start(intent, REQUEST_FOLDER);
     }
 
-    public static void launchSaveFile(String mimeType) {
+    public static void launchSaveFile(String mimeType, String fileName) {
         Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
 
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType(mimeType);
+        intent.putExtra(Intent.EXTRA_TITLE, fileName);
 
         intent.addFlags(
             Intent.FLAG_GRANT_READ_URI_PERMISSION |
@@ -93,6 +95,115 @@ public class NextTaskActivity extends PythonActivity {
         start(intent, REQUEST_SAVE_FILE);
     }
 
+    public static void launchExportFolder() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION |
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        );
+
+        start(intent, REQUEST_EXPORT_FOLDER);
+    }
+
+    public static void copyFolderToTree(String treeString, String sourcePath) {
+        final NextTaskActivity activity = instance;
+        if (activity == null) {
+            setError("NextTaskActivity is not running (check AndroidManifest)");
+            return;
+        }
+
+        executor.execute(() -> {
+            try {
+                Uri treeUri = Uri.parse(treeString);
+                Uri root = DocumentsContract.buildDocumentUriUsingTree(
+                    treeUri, DocumentsContract.getTreeDocumentId(treeUri));
+
+                exportToDocument(activity, treeUri, root, new File(sourcePath));
+                setResult("{\"ok\":true}");
+            } catch (Exception e) {
+                setError(e.toString());
+            }
+        });
+    }
+
+    // Creates or reuses `source` inside `parent`, overwriting existing files
+    private static void exportToDocument(
+            NextTaskActivity activity, Uri treeUri, Uri parent, File source)
+            throws Exception {
+
+        Uri target = findChild(activity, treeUri, parent, source.getName());
+
+        if (target == null) {
+            target = DocumentsContract.createDocument(
+                activity.getContentResolver(),
+                parent,
+                source.isDirectory()
+                    ? DocumentsContract.Document.MIME_TYPE_DIR
+                    : "application/octet-stream",
+                source.getName());
+        }
+
+        if (target == null) {
+            throw new Exception("Cannot create: " + source.getName());
+        }
+
+        if (source.isDirectory()) {
+            File[] children = source.listFiles();
+            if (children == null) {
+                throw new Exception("Cannot read: " + source);
+            }
+            for (File child : children) {
+                exportToDocument(activity, treeUri, target, child);
+            }
+            return;
+        }
+
+        try (InputStream input = new FileInputStream(source);
+             OutputStream output =
+                 activity.getContentResolver().openOutputStream(target, "wt")) {
+
+            if (output == null) {
+                throw new Exception("Cannot open: " + source.getName());
+            }
+
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = input.read(buffer)) != -1) {
+                output.write(buffer, 0, count);
+            }
+        }
+    }
+
+    private static Uri findChild(
+            NextTaskActivity activity, Uri treeUri, Uri parent, String name)
+            throws Exception {
+
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(
+            treeUri, DocumentsContract.getDocumentId(parent));
+
+        String[] projection = {
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME
+        };
+
+        try (Cursor cursor = activity.getContentResolver().query(
+                children, projection, null, null, null)) {
+
+            if (cursor == null) {
+                throw new Exception("Cannot list folder contents");
+            }
+
+            while (cursor.moveToNext()) {
+                if (name.equals(cursor.getString(1))) {
+                    return DocumentsContract.buildDocumentUriUsingTree(
+                        treeUri, cursor.getString(0));
+                }
+            }
+        }
+        return null;
+    }
+    
     @Override
     protected void onActivityResult(
             int requestCode,
@@ -103,7 +214,8 @@ public class NextTaskActivity extends PythonActivity {
 
         if (requestCode != REQUEST_FILES &&
             requestCode != REQUEST_FOLDER &&
-            requestCode != REQUEST_SAVE_FILE) {
+            requestCode != REQUEST_SAVE_FILE &&
+            requestCode != REQUEST_EXPORT_FOLDER) {
             return;
         }
 
@@ -112,7 +224,8 @@ public class NextTaskActivity extends PythonActivity {
             return;
         }
 
-        if (requestCode == REQUEST_SAVE_FILE) {
+        if (requestCode == REQUEST_SAVE_FILE ||
+            requestCode == REQUEST_EXPORT_FOLDER) {
             Uri uri = data.getData();
 
             try {
@@ -353,7 +466,7 @@ public class NextTaskActivity extends PythonActivity {
 
         try (
             java.io.OutputStream output =
-                instance.getContentResolver().openOutputStream(uri, "w")
+                instance.getContentResolver().openOutputStream(uri, "wt")
         ) {
             if (output == null) {
                 throw new Exception("Cannot open destination");
