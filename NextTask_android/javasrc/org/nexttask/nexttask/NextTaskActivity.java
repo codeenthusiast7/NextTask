@@ -106,6 +106,34 @@ public class NextTaskActivity extends PythonActivity {
         start(intent, REQUEST_EXPORT_FOLDER);
     }
 
+    public static void openFile(String path) throws Exception {
+        if (instance == null) {
+            throw new Exception("Activity unavailable");
+        }
+
+        String root = instance.getFilesDir().getCanonicalPath() + File.separator;
+        String full = new File(path).getCanonicalPath();
+        if (!full.startsWith(root)) {
+            throw new Exception("File is outside app storage: " + full);
+        }
+
+        Uri uri = new Uri.Builder()
+            .scheme("content")
+            .authority(instance.getPackageName() + ".notes")
+            .encodedPath(Uri.encode(full.substring(root.length()), "/"))
+            .build();
+
+        Intent intent = new Intent(Intent.ACTION_VIEW);
+        intent.setDataAndType(uri, instance.getContentResolver().getType(uri));
+        intent.addFlags(
+            Intent.FLAG_GRANT_READ_URI_PERMISSION |
+            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        );
+
+        // Throws ActivityNotFoundException if no app handles this type
+        instance.startActivity(intent);
+    }
+
     public static void copyFolderToTree(String treeString, String sourcePath) {
         final NextTaskActivity activity = instance;
         if (activity == null) {
