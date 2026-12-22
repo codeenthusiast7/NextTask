@@ -14,7 +14,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.Locale;
 
-// Read-only access to private files, only for apps we grant a URI to
+// Read/write access to private files, only for apps we grant a URI to
 public class NotesProvider extends ContentProvider {
 
     @Override
@@ -48,11 +48,9 @@ public class NotesProvider extends ContentProvider {
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode)
             throws FileNotFoundException {
-        if (!"r".equals(mode)) {
-            throw new FileNotFoundException("Read only");
-        }
+        // handles "r", "w", "wt", "wa", "rw" and "rwt"
         return ParcelFileDescriptor.open(
-            fileFor(uri), ParcelFileDescriptor.MODE_READ_ONLY);
+            fileFor(uri), ParcelFileDescriptor.parseMode(mode));
     }
 
     @Override
