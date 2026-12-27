@@ -19,6 +19,6 @@ Click on the labels to edit only a specific column for a selected task.
 
 "Find weights based on chance" from Edit menu lets you give tasks your own chance to be chosen.
 
-Upcoming features: search field, to search through the "keywords" column of completed tasks.
+Upcoming features: a tab to view/edit all related files to current task.
 
 Credits to Codemy.com on youtube for teaching me about treeview, basic GUI stuff and for inspiring the layout. (https://www.youtube.com/watch?v=G9seoA3Mv4Y)
