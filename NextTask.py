@@ -1,29 +1,30 @@
 from pathlib import Path
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QDialog,
-    QPushButton, QLabel, QLineEdit, QTextEdit, QTreeView, QFileDialog, QScrollArea,
-    QMessageBox, QSplitter, QFrame, QSizePolicy, QAbstractItemView, QToolBar, QToolButton,
-    QMenu
+    QPushButton, QLabel, QLineEdit, QTextEdit, QTreeView, QFileDialog, QSlider,
+    QMessageBox, QSplitter, QFrame, QSizePolicy, QAbstractItemView, QInputDialog
 )
 from PySide6.QtGui import (
     QFont, QColor, QTextCursor, QTextCharFormat, QStandardItemModel,
-    QStandardItem, QIcon, QBrush, QDesktopServices
+    QStandardItem, QIcon, QBrush, QDesktopServices, QPixmap, QPainter
 )
 from PySide6.QtCore import (
     Qt, QItemSelectionModel, QSortFilterProxyModel, QObject, Signal, QSettings, 
-    QStandardPaths, QUrl, QSysInfo, QFile, QIODevice
+    QStandardPaths, QUrl, QSysInfo, QTimer
 )
 import sys
 import sqlite3
 import random
 import re
 from string import ascii_lowercase
-from datetime import datetime
+from datetime import date, datetime
 import shutil
 from fractions import Fraction
 from math import lcm
+from PySide6.QtSvg import QSvgRenderer
 import resources_rc
 import csv
+import filecmp
 
 if QSysInfo.productType() == "windows":
     default_fg = "SystemButtonText"
@@ -122,31 +123,41 @@ bt_style_tabs = """
 
 settings = QSettings("NextTask", "NextTask")
 
-def update_row_pos():
-    if w.movedRows:
-        conn = sqlite3.connect(tasks_db)
-        c = conn.cursor()
-        c.execute('SELECT rowid, * FROM tasks')
-        tasks = c.fetchall()
-        for task in tasks:
-            for row in range(w.tree_model.rowCount()):
-                iid = w.tree_model.item(row, 0).data(Qt.ItemDataRole.UserRole)
-                if task[0] != iid:
-                    continue
-                row_pos = int(w.tree_model.item(row, 0).text())
-                if task[1] == row_pos:
-                    break
-                command = "UPDATE tasks SET row_pos = :row_pos WHERE rowid = :rowid"
-                c.execute(command, 
-                          {
-                            'row_pos': row_pos,
-                            'rowid': task[0]
-                          })
-                break
-        conn.commit()
-        conn.close()
 
-        w.movedRows = False
+_folder_icon = None
+
+
+def folder_icon():
+    """Draw the SVG ourselves, so Qt's SVG plugins are not needed."""
+    global _folder_icon
+
+    if _folder_icon is None:
+        renderer = QSvgRenderer(icon_folder_dir)
+
+        if not renderer.isValid():
+            print(f"Cannot load icon: {icon_folder_dir}", file=sys.stderr)
+            style = QApplication.style()
+            return style.standardIcon(style.StandardPixmap.SP_DirIcon)
+
+        renderer.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        pixmap = QPixmap(128, 128)
+        pixmap.fill(Qt.GlobalColor.transparent)
+
+        painter = QPainter(pixmap)
+        renderer.render(painter)
+        painter.end()
+
+        _folder_icon = QIcon(pixmap)
+
+    return _folder_icon
+
+
+def delete_folder(folder):
+    """Permanently delete a task's Notes folder, if it has one."""
+    folder = Path(folder)
+
+    if folder.is_dir():
+        shutil.rmtree(folder)
 
 
 def numerate(model):
@@ -157,8 +168,27 @@ def numerate(model):
             item.setText(str(row + 1))
             item.setData(row + 1, Qt.ItemDataRole.UserRole + 1)
 
-    if not w.movedRows:
-        w.movedRows = True
+    conn = sqlite3.connect(tasks_db)
+    c = conn.cursor()
+    c.execute('SELECT rowid, * FROM tasks')
+    tasks = c.fetchall()
+    for task in tasks:
+        for row in range(w.tree_model.rowCount()):
+            iid = w.tree_model.item(row, 0).data(Qt.ItemDataRole.UserRole)
+            if task[0] != iid:
+                continue
+            row_pos = int(w.tree_model.item(row, 0).text())
+            if task[1] == row_pos:
+                break
+            command = "UPDATE tasks SET row_pos = :row_pos WHERE rowid = :rowid"
+            c.execute(command, 
+                        {
+                        'row_pos': row_pos,
+                        'rowid': task[0]
+                        })
+            break
+    conn.commit()
+    conn.close()
 
 
 def addup(chars):
@@ -251,6 +281,24 @@ def handle_urls(urls):
     
     return paths[0] if len(paths) == 1 else paths
 
+def folder_diff(original, imported):
+    """Compare two folders by relative file names and contents."""
+    def files(folder):
+        # a missing folder just gives an empty dict
+        return {p.relative_to(folder).as_posix(): p
+                for p in folder.rglob("*") if p.is_file()}
+
+    a, b = files(original), files(imported)
+
+    return {
+        "Only in original": sorted(a.keys() - b.keys()),
+        "Only in imported": sorted(b.keys() - a.keys()),
+        "Different content": sorted(
+            name for name in a.keys() & b.keys()
+            if not filecmp.cmp(a[name], b[name], shallow=False)
+        ),
+    }
+
 
 class ErrorRedirector(QObject):
     text_written = Signal(str)
@@ -335,11 +383,9 @@ class NextTask(QMainWindow):
         self.mem_index = 0
         self.active_task = None
         self.last_completed_task = None
-        self.score = 0
         self.total_score = 0
         self.focused = []
         self.held = []
-        self.movedRows = False
         self.doubleClicked = False
         self.ewm_rows = []
         self.ewm_chances = []
@@ -365,13 +411,13 @@ class NextTask(QMainWindow):
         export_completed_action = file_menu.addAction('Export completed tasks')
         export_completed_action.triggered.connect(lambda: self.export_tasks(self.tree_completed))
         file_menu.addSeparator()
-        exit_action = file_menu.addAction('Exit')
-        exit_action.triggered.connect(self.network)
         edit_menu = menubar.addMenu('Edit')
         find_weights_action = edit_menu.addAction('Find weights based on chance')
         find_weights_action.triggered.connect(self.show_hide_ewm)
         help_menu = menubar.addAction('Help')
         help_menu.triggered.connect(lambda: QMessageBox.information(self, 'Help', helptext))
+        file_menu.addSeparator()
+        file_menu.addAction("Exit", self.app_exit)
 
         self.setCentralWidget(central)
 
@@ -385,10 +431,20 @@ class NextTask(QMainWindow):
         top_bar.setContentsMargins(0, 0, 0, 0)
         top_bar.setSpacing(0)
 
-        lbl_score = QLabel(f"Completed this session: {self.score}")
-        top_bar.addWidget(lbl_score)
+        self.lbl_score = QLabel()
+        self.update_today_label()
+        top_bar.addWidget(self.lbl_score)
         self.lbl_score_all = QLabel("")
         top_bar.addWidget(self.lbl_score_all)
+
+        # Reset the daily count if the app stays open past midnight
+        day_timer = QTimer(self)
+        day_timer.timeout.connect(self.update_today_label)
+        day_timer.start(60_000)
+        # Timers may be paused in the background, so also refresh on return
+        QApplication.instance().applicationStateChanged.connect(
+            lambda _: self.update_today_label()
+        )
 
 
         def bt_call1():
@@ -564,7 +620,7 @@ class NextTask(QMainWindow):
         self.tree.setEditTriggers(QTreeView.NoEditTriggers)
 
         self.tree_model_completed = QStandardItemModel(0, 4)
-        self.tree_model_completed.setHorizontalHeaderLabels(["No.", "Name", "Task", "Keywords", "Files", "Date", "Completitions"])
+        self.tree_model_completed.setHorizontalHeaderLabels(["No.", "Name", "Task", "Keywords", "Files", "Date", "Difficulty", "Completions"])
         self.tree_completed = TreeViewCompleted()
         self.tree_completed.setModel(self.tree_model_completed)
         self.tree_completed.setColumnWidth(0, 40)
@@ -633,14 +689,14 @@ class NextTask(QMainWindow):
         bt_rl = QPushButton('roll lower')
         bt_rd = QPushButton('roll different')
         bt_rt = QPushButton('roll task')
-        bt_clear = QPushButton('clear text')
+        bt_clear_txt = QPushButton('clear text')
         bt_complete = QPushButton('complete')
         bt_edit = QPushButton('Edit')
 
         mid_layout.addWidget(bt_rl)
         mid_layout.addWidget(bt_rd)
         mid_layout.addWidget(bt_rt)
-        mid_layout.addWidget(bt_clear)
+        mid_layout.addWidget(bt_clear_txt)
         mid_layout.addWidget(bt_complete)
         mid_layout.addWidget(bt_edit)
 
@@ -649,7 +705,7 @@ class NextTask(QMainWindow):
             qle_current_task.setText(output)
             row_found = find_in_tree_completed(output)
             if row_found is not None:
-                times_done = self.tree_model_completed.item(row_found, 6).text()
+                times_done = self.tree_model_completed.item(row_found, 7).text()
                 output += f'\nTask (No. {self.tree_model_completed.item(row_found, 0).text()}) has already been completed {times_done} time'
                 if times_done != '1':
                     output += 's'
@@ -765,22 +821,22 @@ class NextTask(QMainWindow):
                     if QMessageBox.question(self, 'Confirm', 'Complete the same task again?') != QMessageBox.Yes:
                         return
 
-                completitions = int(self.tree_model_completed.item(row_found, 6).text()) + 1
+                completions = int(self.tree_model_completed.item(row_found, 7).text()) + 1
 
                 conn = sqlite3.connect(completed_db)
                 c = conn.cursor()
                 c.execute('''
                     UPDATE tasks
-                    SET completitions = :completitions
+                    SET completions = :completions
                     WHERE rowid = :rowid
                 ''', {
-                    'completitions': completitions,
+                    'completions': completions,
                     'rowid': self.tree_model_completed.item(row_found, 0).data(Qt.ItemDataRole.UserRole)
                 })
                 conn.commit()
                 conn.close()
                 
-                self.tree_model_completed.item(row_found, 6).setText(str(completitions))
+                self.tree_model_completed.item(row_found, 7).setText(str(completions))
                 self.last_completed_task = self.tree_model_completed.item(row_found, 0).text()
             else:
                 dialog = QDialog(self)
@@ -805,6 +861,19 @@ class NextTask(QMainWindow):
                 bt_files = QPushButton("Upload")
                 layout_up.addWidget(lbl_files, 1, 0)
                 layout_up.addWidget(bt_files, 1, 1)
+
+                lbl_difficulty = QLabel("Difficulty: 1")
+                sld_difficulty = QSlider(Qt.Orientation.Horizontal)
+                sld_difficulty.setRange(1, 3)
+                sld_difficulty.setPageStep(1)
+                sld_difficulty.setTickInterval(1)
+                sld_difficulty.setTickPosition(QSlider.TickPosition.TicksBelow)
+                sld_difficulty.setMinimumHeight(48)  # easier to touch
+                sld_difficulty.valueChanged.connect(
+                    lambda value: lbl_difficulty.setText(f"Difficulty: {value}")
+                )
+                layout_up.addWidget(lbl_difficulty, 2, 0)
+                layout_up.addWidget(sld_difficulty, 2, 1)
 
                 bt_cancel = QPushButton("Cancel")
                 bt_ok = QPushButton("OK")
@@ -841,13 +910,15 @@ class NextTask(QMainWindow):
                 conn = sqlite3.connect(completed_db)
                 c = conn.cursor()
                 datetime_obj = datetime.now()
-                c.execute('''INSERT INTO tasks VALUES (
+                c.execute('''INSERT INTO tasks (name, task, keywords, folder_url,
+                   datetime, difficulty, completions) VALUES (
                                                         :name,
                                                         :task,
                                                         :keywords,
                                                         :folder_url,
                                                         :datetime,
-                                                        :completitions
+                                                        :difficulty,
+                                                        :completions
                                                     )
                         ''', {
                             'name': name,
@@ -855,11 +926,13 @@ class NextTask(QMainWindow):
                             'keywords': qle_keywords.text(),
                             'folder_url': None,
                             'datetime': datetime_obj.isoformat(),
-                            'completitions': 1
+                            'difficulty': sld_difficulty.value(),
+                            'completions': 1
                 })
 
                 rowid = c.lastrowid
                 folder_url = notes_url / f'{rowid}'  # .../Notes/1
+                delete_folder(folder_url)
 
                 c.execute('''
                     UPDATE tasks
@@ -883,23 +956,24 @@ class NextTask(QMainWindow):
                     QStandardItem(qle_keywords.text()),
                     QStandardItem(''),
                     QStandardItem(datetime_obj.strftime("%Y-%m-%d")),
+                    QStandardItem(str(sld_difficulty.value())),
                     QStandardItem('1')
                 ]
                 row_items[0].setData(rowid, Qt.ItemDataRole.UserRole)
                 row_items[0].setData(self.tree_model_completed.rowCount() + 1, Qt.ItemDataRole.UserRole + 1)
                 row_items[2].setData(full_task, Qt.ItemDataRole.UserRole)
                 if fnames:
-                    row_items[4].setIcon(QIcon(icon_folder_dir))
+                    row_items[4].setIcon(folder_icon())
                 row_items[4].setData(folder_url, Qt.ItemDataRole.UserRole)
                 row_items[5].setData(datetime_obj, Qt.ItemDataRole.UserRole)
                 row_items[6].setTextAlignment(Qt.AlignCenter)
+                row_items[7].setTextAlignment(Qt.AlignCenter)
                 conn.commit()
                 conn.close()
                 self.tree_model_completed.appendRow(row_items)
                 self.last_completed_task = row_items[0].text()
 
-            self.score += 1
-            lbl_score.setText(f"Completed this session: {self.score}")
+            self.add_today_completion()
             self.total_score += 1
             self.lbl_score_all.setText(f'Completed: {self.total_score}')
             self.txt_main.append('Completed')
@@ -981,7 +1055,7 @@ class NextTask(QMainWindow):
         bt_remove = QPushButton('Remove selected')
         bt_up = QPushButton('Move up')
         bt_down = QPushButton('Move down')
-        bt_clear = QPushButton('Clear entries')
+        bt_clear_entries = QPushButton('Clear entries')
         bt_selectall = QPushButton('Select all')
 
         edit_layout_2.addWidget(bt_update, 0, 0)
@@ -989,7 +1063,7 @@ class NextTask(QMainWindow):
         edit_layout_2.addWidget(bt_remove, 0, 2)
         edit_layout_2.addWidget(bt_up, 0, 3)
         edit_layout_2.addWidget(bt_down, 0, 4)
-        edit_layout_2.addWidget(bt_clear, 0, 5)
+        edit_layout_2.addWidget(bt_clear_entries, 0, 5)
         edit_layout_2.addWidget(bt_selectall, 1, 0, 1, 6)
 
         edit_frame_1.setVisible(False)
@@ -997,7 +1071,6 @@ class NextTask(QMainWindow):
 
 
         def update_task():
-            update_row_pos()
             proxy_indexes = self.tree.selectionModel().selectedRows()
             source_indexes = [self.proxy.mapToSource(pindex) for pindex in proxy_indexes]
             selection_rowids = [self.tree_model.itemFromIndex(sindex).data(Qt.ItemDataRole.UserRole) for sindex in source_indexes]
@@ -1027,7 +1100,12 @@ class NextTask(QMainWindow):
                 changes.append("randomizer")
             conn = sqlite3.connect(tasks_db)
             c = conn.cursor()
-            command = f"UPDATE tasks SET {','.join([f"{change} = :{change}" for change in changes])} WHERE rowid = :rowid"
+            command = f"""
+                UPDATE tasks
+                SET {','.join([f'{change} = :{change}' for change in changes])}
+                WHERE rowid = :rowid
+                AND ({' OR '.join([f'{change} IS NOT :{change}' for change in changes])})
+            """
             for rowid in selection_rowids:
                 c.execute(command, 
                           {
@@ -1042,16 +1120,15 @@ class NextTask(QMainWindow):
             for task in c.fetchall():
                 for column, value in enumerate(task[1:]):  # task[0] is row_pos
                     if columns[column] in changes:
-                        if column == 0 and self.memory[0] == self.tree_model.item(task[0] - 1, 1).text():
+                        if column == 0 and self.memory and self.memory[0] == self.tree_model.item(task[0] - 1, 1).text():
                             self.memory[0] = self.qle_name.text()
                         self.tree_model.item(task[0] - 1, column + 1).setText(str(value))
             conn.commit()
             conn.close()
 
-            if self.memory:
-                if "randomizer" in changes and self.memory[0] == self.qle_name.text():
-                    self.memory[1] = list(re.finditer(patterns[3], self.qle_routput.text()))
-                    self.memory[2] = [m.span() for m in self.memory[1]]
+            if self.memory and "randomizer" in changes and self.memory[0] == self.qle_name.text():
+                self.memory[1] = list(re.finditer(patterns[3], self.qle_routput.text()))
+                self.memory[2] = [m.span() for m in self.memory[1]]
 
 
         def add_task():
@@ -1120,19 +1197,18 @@ class NextTask(QMainWindow):
                 db = tasks_db
                 model = self.tree_model
                 selection_model = self.tree.selectionModel()
-                proxy_indexes = selection_model.selectedRows()
-                selection = [self.proxy.mapToSource(pindex) for pindex in proxy_indexes]
+                selection = [self.proxy.mapToSource(pindex) for pindex in selection_model.selectedRows()]
             elif self.tree_completed.isVisible():
                 db = completed_db
                 model = self.tree_model_completed
                 selection_model = self.tree_completed.selectionModel()
-                selection = selection_model.selectedRows()
+                selection = [self.proxy_completed.mapToSource(pindex) for pindex in selection_model.selectedRows()]
             else:
                 return
         
             if not selection:
                 return
-            if QMessageBox.question(self, 'Warning!', 'Delete the selected tasks?') != QMessageBox.Yes:
+            if QMessageBox.question(self, 'Warning!', 'Delete the selected tasks and any stored files?') != QMessageBox.Yes:
                 return
             conn = sqlite3.connect(db)
             c = conn.cursor()
@@ -1140,6 +1216,12 @@ class NextTask(QMainWindow):
             for row in rows:
                 row_item = model.item(row, 0)
                 rowid = int(row_item.data(Qt.ItemDataRole.UserRole))
+                if db == completed_db:
+                    try:
+                        delete_folder(model.item(row, 4).data(Qt.ItemDataRole.UserRole))
+                    except OSError as e:
+                        self.txt_main.append(f"Task not removed, cannot delete its files: {e}")
+                        continue
                 c.execute('DELETE from tasks WHERE rowid=?', (rowid,))
                 model.removeRow(row)
             conn.commit()
@@ -1314,12 +1396,50 @@ class NextTask(QMainWindow):
 
                 if fnames:
                     if not Path(folder_url).is_dir():
-                        self.tree_model_completed.item(index.row(), 4).setIcon(QIcon(icon_folder_dir))
+                        self.tree_model_completed.item(index.row(), 4).setIcon(folder_icon())
 
                     folder_url.mkdir(exist_ok=True)
                     for fname in fnames:
                         if fname.is_file():
                             shutil.copy2(fname, folder_url)
+
+        def edit_completed(rows, column):
+            """Set Keywords (3) or Difficulty (6) for rows of the completed model."""
+            model = self.tree_model_completed
+            current = model.item(rows[0], column).text()
+            if column == 3:
+                value, ok = QInputDialog.getText(
+                    self, "Edit keywords", f"Keywords ({len(rows)} selected)",
+                    QLineEdit.EchoMode.Normal, current)
+                value = value.strip()[:100]
+                field = "keywords"
+            else:
+                value, ok = QInputDialog.getInt(
+                    self, "Edit difficulty", f"Difficulty 1-3 ({len(rows)} selected)",
+                    int(current or 1), 1, 3)
+                field = "difficulty"
+            if not ok:
+                return
+
+            conn = sqlite3.connect(completed_db)
+            conn.executemany(
+                f"UPDATE tasks SET {field} = ? WHERE rowid = ?",
+                [(value, model.item(row, 0).data(Qt.ItemDataRole.UserRole))
+                 for row in rows])
+            conn.commit()
+            conn.close()
+
+            for row in rows:
+                model.item(row, column).setText(str(value))
+
+        def completed_double_click(index):
+            if not index.isValid():
+                return
+            if index.column() in (3, 6):
+                row = self.proxy_completed.mapToSource(index).row()
+                edit_completed([row], index.column())
+            elif index.column() == 4:
+                open_folder(index)
 
 
         # Connections
@@ -1330,7 +1450,7 @@ class NextTask(QMainWindow):
         bt_rl.clicked.connect(rl)
         bt_rd.clicked.connect(rd)
         bt_rt.clicked.connect(rt)
-        bt_clear.clicked.connect(lambda: self.txt_main.clear())
+        bt_clear_txt.clicked.connect(lambda: self.txt_main.clear())
         bt_complete.clicked.connect(complete)
         bt_edit.clicked.connect(toggle_edit_frames)
         bt_update.clicked.connect(update_task)
@@ -1338,19 +1458,15 @@ class NextTask(QMainWindow):
         bt_remove.clicked.connect(remove_selected)
         bt_up.clicked.connect(up)
         bt_down.clicked.connect(down)
-        bt_clear.clicked.connect(self.clear_entries)
+        bt_clear_entries.clicked.connect(self.clear_entries)
         bt_selectall.clicked.connect(self.select_all)
         bt_left.clicked.connect(lambda: move(-1))
         bt_right.clicked.connect(lambda: move(1))
         bt_hold.clicked.connect(hold)
         bt_tasks.clicked.connect(bt_call1)
         bt_completed_tasks.clicked.connect(bt_call2)
-        self.qle_name.returnPressed.connect(update_task)
-        self.qle_wgt.returnPressed.connect(update_task)
-        self.qle_onoff.returnPressed.connect(update_task)
-        self.qle_routput.returnPressed.connect(update_task)
         self.tree.doubleClicked.connect(double_click)
-        self.tree_completed.doubleClicked.connect(open_folder)
+        self.tree_completed.doubleClicked.connect(completed_double_click)
         qle_current_task.textChanged.connect(lambda text: settings.setValue("NextTask", text))
 
 
@@ -1374,8 +1490,13 @@ class NextTask(QMainWindow):
                     keywords text,
                     folder_url text,
                     datetime text,
-                    completitions integer)
+                    difficulty integer,
+                    completions integer)
                     ''')
+            # upgrade databases created before the difficulty column
+            columns = [info[1] for info in c.execute('PRAGMA table_info(tasks)')]
+            if 'difficulty' not in columns:
+                c.execute('ALTER TABLE tasks ADD COLUMN difficulty integer')
             conn.commit()
             conn.close()
 
@@ -1399,9 +1520,12 @@ class NextTask(QMainWindow):
                 row_items[2].setTextAlignment(Qt.AlignCenter)
                 row_items[3].setTextAlignment(Qt.AlignCenter)
                 self.tree_model.appendRow(row_items)
+
             conn = sqlite3.connect(completed_db)
             c = conn.cursor()
-            c.execute('SELECT rowid, * FROM tasks')
+            c.execute('''SELECT rowid, name, task, keywords, folder_url,
+                            datetime, difficulty, completions
+                        FROM tasks''')
             ctasks = c.fetchall()
             conn.close()
             for n, ctask in enumerate(ctasks):
@@ -1411,7 +1535,15 @@ class NextTask(QMainWindow):
                 else:
                     datetime_obj = None
                     datetime_strf = None
-                self.total_score += ctask[6]
+                if ctask[6]:
+                    difficulty = ctask[6]
+                else:
+                    difficulty = 1
+                if ctask[7]:
+                    completions = ctask[7]
+                else:
+                    completions = 1
+                self.total_score += completions
                 row_items = [
                     QStandardItem(str(n + 1)),
                     QStandardItem(ctask[1]),
@@ -1419,16 +1551,18 @@ class NextTask(QMainWindow):
                     QStandardItem(ctask[3]),
                     QStandardItem(''),
                     QStandardItem(datetime_strf),
-                    QStandardItem(str(ctask[6])),
+                    QStandardItem(str(difficulty)),
+                    QStandardItem(str(completions)),
                 ]
                 row_items[0].setData(ctask[0], Qt.ItemDataRole.UserRole)
                 row_items[0].setData(n + 1, Qt.ItemDataRole.UserRole + 1)
                 row_items[2].setData(f"{ctask[1]}, {ctask[2]}", Qt.ItemDataRole.UserRole)
                 if Path(ctask[4]).is_dir():
-                    row_items[4].setIcon(QIcon(icon_folder_dir))
+                    row_items[4].setIcon(folder_icon())
                 row_items[4].setData(ctask[4], Qt.ItemDataRole.UserRole)
                 row_items[5].setData(datetime_obj, Qt.ItemDataRole.UserRole)
                 row_items[6].setTextAlignment(Qt.AlignCenter)
+                row_items[7].setTextAlignment(Qt.AlignCenter)
                 self.tree_model_completed.appendRow(row_items)
 
         create_databases()
@@ -1437,6 +1571,20 @@ class NextTask(QMainWindow):
         self.lbl_score_all.setText(f'Completed: {self.total_score}')
         qle_current_task.setText(settings.value("NextTask", ""))
 
+
+    def today_count(self):
+        if settings.value("today/date", "") != date.today().isoformat():
+            return 0
+        return int(settings.value("today/count", 0))
+
+    def update_today_label(self):
+        self.lbl_score.setText(f"Completed today: {self.today_count()}")
+
+    def add_today_completion(self):
+        count = self.today_count() + 1
+        settings.setValue("today/date", date.today().isoformat())
+        settings.setValue("today/count", count)
+        self.update_today_label()
 
     def show_hide_ewm(self):
         if self.txt_main.isVisible():
@@ -1578,7 +1726,6 @@ class NextTask(QMainWindow):
         if QMessageBox.question(self, 'Apply', 'Apply the weights?') != QMessageBox.Yes:
             return
 
-        update_row_pos()
         conn = sqlite3.connect(tasks_db)
         c = conn.cursor()
         for i in range(len(self.ewm_rows)):
@@ -1697,18 +1844,18 @@ class NextTask(QMainWindow):
                 if int(repet.group("num_lo")) > int(repet.group("num_hi")):
                     self.txt_main.append(f"Skipped: {repet.group('match')}. Try: {repet.group('name')} ([{repet.group('num_hi')}-{repet.group('num_lo')}])")
                     continue
-                rizer.append(f"{repet.group("name")} [{repet.group("num_lo")}-{repet.group("num_hi")}]")
+                rizer.append(f'{repet.group("name")} [{repet.group("num_lo")}-{repet.group("num_hi")}]')
             elif repet.group("str_lo"):
                 if addup(repet.group("str_lo")) > addup(repet.group("str_hi")):
                     self.txt_main.append(f"Skipped: {repet.group('match')}. Try: {repet.group('name')} ([{repet.group('str_hi')}-{repet.group('str_lo')}])")
                     continue
-                rizer.append(f"{repet.group("name")} [{repet.group("str_lo")}-{repet.group("str_hi")}]")
+                rizer.append(f'{repet.group("name")} [{repet.group("str_lo")}-{repet.group("str_hi")}]')
             else:
                 reg2 = list(re.finditer(pattern_sample, repet.group("choices")))
-                rizer.append(
-                    f"{repet.group("name")} [{', '.join([f'{repet2.group("name")}/{repet2.group("weight")}' if repet2.group("weight") else repet2.group("name") for repet2 in reg2])}]")
+                items = [f"{r.group('name')}/{r.group('weight')}" if r.group("weight") else r.group("name") for r in reg2]
+                rizer.append(f'{repet.group("name")} [{", ".join(items)}]')
         rizer = ', '.join(rizer)
-        if mode == (1,) or mode == (2,):
+        if mode in (1, 2):
             self.qle_routput.setText(rizer)
         return rizer
 
@@ -1723,13 +1870,9 @@ class NextTask(QMainWindow):
         with open(fname, 'w', encoding='utf-8') as f:
             model = tree.model().sourceModel()
             row_items_list = [
-                [
-                    model.item(row, column)
-                    for column in range(model.columnCount())
-                ]
+                [model.item(row, column) for column in range(model.columnCount())]
                 for row in range(model.rowCount())
             ]
-
             row_items_list.sort(key=lambda row_items: int(row_items[0].text()))
 
             writer = csv.writer(f)
@@ -1739,14 +1882,15 @@ class NextTask(QMainWindow):
                     writer.writerow([item.text() for item in row_items])
             elif tree == self.tree_completed:
                 for row_items in row_items_list:
-                    row = [
+                    date = row_items[5].data(Qt.ItemDataRole.UserRole)
+                    writer.writerow([
                         row_items[0].data(Qt.ItemDataRole.UserRole),
                         *[item.text() for item in row_items[1:3]],
                         f"[{row_items[3].text()}]",
-                        row_items[5].data(Qt.ItemDataRole.UserRole).isoformat() if row_items[5].data(Qt.ItemDataRole.UserRole) else "",
-                        row_items[6].text()
-                    ]
-                    writer.writerow(row)
+                        date.isoformat() if date else "",
+                        row_items[6].text(),   # difficulty
+                        row_items[7].text()    # completions
+                    ])
 
                 if (Path(notes_url).is_dir() and any(notes_url.iterdir())
                     and QMessageBox.question(self, 'Backup Notes?', 'Do you also want to export the Notes folder?') == QMessageBox.Yes):
@@ -1831,35 +1975,39 @@ class NextTask(QMainWindow):
                     reader = csv.reader(f)
 
                     if db == tasks_db:
-                        row_items_list = []
                         c.execute('SELECT * FROM tasks')
                         tasks = c.fetchall()
                         names = [task[1] for task in tasks]
                         for row in reader:
                             if len(row) < 2:
-                                self.txt_main.append(f"Skipped: {row}. Try: [row_pos, name]")
-                                continue
-                            try:
-                                row_pos = int(row[0])
-                            except ValueError:
-                                self.txt_main.append(f"Invalid row value: {row[0]}, for row: {row}")
-                                continue
-                            name = row[1]
+                                if row[0].isdigit():
+                                    self.txt_main.append(f"Skipped: {row}. Try: [row_pos, name]")
+                                    continue
+                                else:
+                                    name = row[0]
+                            else:
+                                name = row[1]
                             if name in names:
                                 continue
-                            if row_pos <= self.tree_model.rowCount():
-                                row_pos = self.tree_model.rowCount() + 1
+                            row_pos = self.tree_model.rowCount() + 1
                             try:
-                                try:
-                                    weight = int(row[2])
-                                    onoff = int(row[3])
-                                except ValueError:
-                                    self.txt_main.append(f"Invalid weight or onoff value: {row[2]}, {row[3]}, for row: {row}")
-                                    continue
+                                weight = int(row[2])
+                            except ValueError:
+                                self.txt_main.append(f"Invalid weight value: {row[2]}, for row: {row}")
+                                continue
                             except IndexError:
                                 weight = 1
+                            try:
+                                onoff = int(row[3])
+                            except ValueError:
+                                self.txt_main.append(f"Invalid onoff value: {row[3]}, for row: {row}")
+                                continue
+                            except IndexError:
                                 onoff = 1
-                            rizer = self.randomizer_check(row[4], 3)
+                            try:
+                                rizer = self.randomizer_check(row[4], 3)
+                            except IndexError:
+                                rizer = default_rizer
                             c.execute('INSERT INTO tasks VALUES (:row_pos, :name, :weight, :onoff, :randomizer)',
                                         {
                                             'row_pos': row_pos,
@@ -1879,12 +2027,8 @@ class NextTask(QMainWindow):
                             row_items[0].setData(row_pos, Qt.ItemDataRole.UserRole + 1)
                             row_items[2].setTextAlignment(Qt.AlignCenter)
                             row_items[3].setTextAlignment(Qt.AlignCenter)
-                            row_items_list.append(row_items)
+                            self.tree_model.appendRow(row_items)
                             names.append(name)
-                        if row_items_list:
-                            row_items_list.sort(key=lambda row_items: int(row_items[0].text()))
-                            for row_items in row_items_list:
-                                self.tree_model.appendRow(row_items)
                     elif db == completed_db:
                         c.execute('SELECT rowid, * FROM tasks')
                         ctasks = c.fetchall()
@@ -1902,33 +2046,57 @@ class NextTask(QMainWindow):
                             name = row[1]
                             try:
                                 task = row[2]
-                                keywords = row[3].replace("[","",1).rsplit(']', 1)[0]
-                                datetime_iso = row[4].strip()
-                                try:
-                                    datetime_obj = datetime.fromisoformat(datetime_iso)
-                                    datetime_strf = datetime_obj.strftime("%Y-%m-%d")
-                                except Exception as e:
-                                    datetime_obj = None
-                                    datetime_strf = None
-                                try:
-                                    completitions = int(row[5])
-                                except ValueError:
-                                    completitions = 1
                             except IndexError:
                                 task = ""
+                            try:
+                                keywords = row[3].replace("[","",1).rsplit(']', 1)[0]
+                            except IndexError:
                                 keywords = ""
+                            try:
+                                datetime_iso = row[4]
+                                datetime_obj = datetime.fromisoformat(datetime_iso)
+                                datetime_strf = datetime_obj.strftime("%Y-%m-%d")
+                            except:
+                                datetime_iso = ""
                                 datetime_obj = None
                                 datetime_strf = None
-                                completitions = 1
-                            if f"{name}, {task}" in ctask_names:
-                                self.txt_main.append(f"'{name}, {task}' already completed. Checks folders with IDs {ctask_ids[ctask_names.index(f'{name}, {task}')]} (original) and {sql_ID} (imported) for differences.")
+                            try:
+                                difficulty = int(row[5])
+                                if difficulty not in (1, 2, 3):
+                                    difficulty = 1
+                            except (ValueError, IndexError):
+                                difficulty = 1
+                            try:
+                                completions = int(row[6])
+                            except (ValueError, IndexError):
+                                completions = 1
+                            key = f"{name}, {task}"
+                            if key in ctask_names:
+                                original_id = ctask_ids[ctask_names.index(key)]
+                                msg = f"'{key}' already completed."
+
+                                if notes_import:
+                                    diff = folder_diff(notes_url / str(original_id),
+                                                       notes_import / str(sql_ID))
+                                    lines = [f"  {label}: {', '.join(names)}"
+                                             for label, names in diff.items() if names]
+                                    if lines:
+                                        msg += (f" Files differ (original ID {original_id}, "
+                                                f"imported ID {sql_ID}):\n" + "\n".join(lines))
+                                    else:
+                                        msg += " No file differences."
+
+                                self.txt_main.append(msg)
                                 continue
-                            c.execute('''INSERT INTO tasks VALUES (:name,
-                                                                    :task,
-                                                                    :keywords,
-                                                                    :folder_url,
-                                                                    :datetime,
-                                                                    :completitions)
+                            c.execute('''INSERT INTO tasks (name, task, keywords, folder_url,
+                                            datetime, difficulty, completions) VALUES (
+                                            :name,
+                                            :task,
+                                            :keywords,
+                                            :folder_url,
+                                            :datetime,
+                                            :difficulty,
+                                            :completions)
                                         ''',
                                         {
                                             'name': name,
@@ -1936,11 +2104,13 @@ class NextTask(QMainWindow):
                                             'keywords': keywords,
                                             'folder_url': None,
                                             'datetime': datetime_iso,
-                                            'completitions': completitions
+                                            'difficulty': difficulty,
+                                            'completions': completions
                                         })
 
                             rowid = c.lastrowid
                             folder_url = notes_url / f'{rowid}'
+                            delete_folder(folder_url)
 
                             c.execute('''
                                 UPDATE tasks
@@ -1968,25 +2138,29 @@ class NextTask(QMainWindow):
                                 QStandardItem(keywords),
                                 QStandardItem(''),
                                 QStandardItem(datetime_strf),
-                                QStandardItem(str(completitions)),
+                                QStandardItem(str(difficulty)),
+                                QStandardItem(str(completions)),
                             ]
                             row_items[0].setData(rowid, Qt.ItemDataRole.UserRole)
                             row_items[0].setData(self.tree_model_completed.rowCount() + 1, Qt.ItemDataRole.UserRole + 1)
                             row_items[2].setData(f"{name}, {task}", Qt.ItemDataRole.UserRole)
                             if folder_url.exists():
-                                row_items[4].setIcon(QIcon(icon_folder_dir))
+                                row_items[4].setIcon(folder_icon())
                             row_items[4].setData(str(folder_url), Qt.ItemDataRole.UserRole)
                             row_items[5].setData(datetime_obj, Qt.ItemDataRole.UserRole)
                             row_items[6].setTextAlignment(Qt.AlignCenter)
+                            row_items[7].setTextAlignment(Qt.AlignCenter)
                             self.tree_model_completed.appendRow(row_items)
                             ctask_names.append(f"{name}, {task}")
+                            ctask_ids.append(rowid)
+                            self.total_score += completions
                         self.lbl_score_all.setText('Completed: ' + str(self.total_score))
                     conn.commit()
                     conn.close()
             except FileNotFoundError:
                 QMessageBox.critical(self, 'Error', f"{fname} file not found")
 
-    def network(self):
+    def app_exit(self):
         if __name__ == '__main__':
             self.close()
             QApplication.quit()
@@ -1996,7 +2170,6 @@ class NextTask(QMainWindow):
 
 if __name__ == '__main__':
     app = QApplication(sys.argv)
-    app.aboutToQuit.connect(update_row_pos)
     w = NextTask()
     w.showMaximized()
     sys.exit(app.exec())
